@@ -7,8 +7,9 @@ using System.Reflection;
 namespace Plugin.RockstarServer.Ros;
 
 /// <summary>
-/// Local stand-in for Rockstar Online Services (*.ros.rockstargames.com), the
-/// backend GTA IV 1.2.0.59 talks to in place of Games for Windows LIVE.
+/// Local stand-in for Rockstar Online Services (*.ros.rockstargames.com):
+/// the rline web services, sign-in and cloud storage shared by GTA IV
+/// (PC 1.2.0.59) and GTA V (PS3 1.27; PC Legacy uses the same services).
 /// </summary>
 public class RosPlugin : ServerPlugin<RosSettings>
 {
@@ -16,6 +17,12 @@ public class RosPlugin : ServerPlugin<RosSettings>
     internal static RosSettings Settings { get; private set; } = new();
 
     private static Dictionary<string, RosCrypto> _crypto = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Every account a sign-in has created, from &lt;DataDir&gt;/accounts.json.</summary>
+    internal static Accounts.RosAccounts Accounts { get; private set; } = null!;
+
+    /// <summary>Live sessions (signed-in clients), in memory.</summary>
+    internal static Accounts.RosSessions Sessions { get; private set; } = new();
 
     /// <summary>The crypto for a ROS title name, or null if it has no usable platform key.</summary>
     internal static RosCrypto? CryptoFor(string rosTitle) => _crypto.GetValueOrDefault(rosTitle);
@@ -27,6 +34,9 @@ public class RosPlugin : ServerPlugin<RosSettings>
     public override void Start()
     {
         Settings = Config;
+        Accounts = new Accounts.RosAccounts(Settings.DataDir, Settings.Auth.FirstRockstarId);
+        Sessions = new Accounts.RosSessions();
+        Log.Information("[ros] {Count} account(s) in {Dir}", Accounts.Count, Settings.DataDir);
 
         var titles = TitleRegistry.All
             .Where(t => string.Equals(t.ProtocolFamily, "ros", StringComparison.OrdinalIgnoreCase))

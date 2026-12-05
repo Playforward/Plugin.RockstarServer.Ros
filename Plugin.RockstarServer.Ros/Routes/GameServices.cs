@@ -1,19 +1,29 @@
+using Plugin.RockstarServer.Ros.Services;
+
 namespace Plugin.RockstarServer.Ros.Routes;
 
 /// <summary>
-/// Every ROS web-service call, answered from files. Nothing about GTA IV's
-/// ROS traffic has been captured from a real server (Rockstar never ran
-/// multiplayer for the 1.2 build), so responses are built by trial and error:
-/// the client's request is captured, a response file is dropped into
-/// Titles/&lt;Title&gt;/ros/&lt;root&gt;/&lt;service&gt;/&lt;method&gt;.xml, and the next
-/// attempt is served it; a call without a file gets
-/// <see cref="RosSettings.MissingResponseStatus"/>. The one exception is
-/// matchmaking.asmx, whose replies depend on who else is hosting and so come
-/// from <see cref="Matchmaking.MatchmakingService"/>.
+/// Every ROS web-service call. In order, a call is answered by:
+///
+///   1. a live service: sign-in (auth.asmx/CreateTicket*), GeoLocation, and
+///      matchmaking.asmx, whose replies depend on server state;
+///   2. a response file, Titles/&lt;Title&gt;/ros/&lt;root&gt;/&lt;service&gt;/&lt;method&gt;.xml
+///      (or .json/.bin), dropped in after looking at the call's capture;
+///   3. a bare success, for calls in <see cref="RosSettings.AlwaysSucceed"/>;
+///   4. otherwise <see cref="RosSettings.MissingResponseStatus"/>, which
+///      keeps the client on its own failure path instead of feeding it a
+///      guessed body.
 /// </summary>
 internal static class GameServices
 {
     private const string Pattern = "/{rosTitle}/{rosVersion}/{rosRoot}/{rosService}/{rosMethod}?{!args}";
+
+    private static readonly Func<RosCall, byte[]?>[] LiveServices =
+    [
+        AuthService.TryAnswer,
+        GeoLocationService.TryAnswer,
+        Matchmaking.MatchmakingService.TryAnswer,
+    ];
 
     [HTTP("POST", Pattern)]
     [HTTP("GET", Pattern)]
@@ -25,45 +35,43 @@ internal static class GameServices
 
         call.Capture();
 
-        var live = Matchmaking.MatchmakingService.TryAnswer(call);
-        if (live is not null)
+        foreach (var service in LiveServices)
         {
-            Respond(s, call, live, XmlContentType, "matchmaking (live)");
+            byte[]? live;
+            try
+            {
+                live = service(call);
+            }
+            catch (Exception e)
+            {
+                Log.Error(e, "[ros] {Call}: live service failed", call.ToString());
+                call.Respond(500, "text/plain", [], "live service threw");
+                return true;
+            }
+            if (live is not null)
+            {
+                call.Respond(200, RosXml.ContentType, live, "live");
+                return true;
+            }
+        }
+
+        if (call.FindResponse() is { } file)
+        {
+            call.Respond(200, file.ContentType, file.Body, file.Path);
             return true;
         }
 
-        var response = call.FindResponse();
-        if (response is null)
+        if (SucceedService.TryAnswer(call) is { } success)
         {
-            if (MissingResponses.First($"{call.Title?.TitleId}{call}", () => { }))
-                Log.Warning("[ros] no response for {Call} yet: put {Method}.xml (or .json/.bin) in {Dir}; answering {Status}",
-                    call.ToString(), call.Method, call.ResponseDir, RosPlugin.Settings.MissingResponseStatus);
-            s.Response.MakeErrorResponse(RosPlugin.Settings.MissingResponseStatus, "");
-            s.SendResponse();
+            call.Respond(200, RosXml.ContentType, success, "AlwaysSucceed");
             return true;
         }
 
-        var (plain, contentType, path) = response.Value;
-        Respond(s, call, plain, contentType, path);
+        if (MissingResponses.First($"{call.Title?.TitleId}{call}", () => { }))
+            Log.Warning("[ros] no response for {Call} yet: put {Method}.xml (or .json/.bin) in {Dir}; answering {Status}",
+                call.ToString(), call.Method, call.ResponseDir, RosPlugin.Settings.MissingResponseStatus);
+        call.Respond(RosPlugin.Settings.MissingResponseStatus, "text/plain", [], "no response file");
         return true;
-    }
-
-    private const string XmlContentType = "text/xml; charset=utf-8";
-
-    /// <summary>
-    /// Sends a 200 with <paramref name="plain"/>, encrypted when the request
-    /// was, and writes it beside the request's capture.
-    /// </summary>
-    private static void Respond(ServerSender s, RosCall call, byte[] plain, string contentType, string source)
-    {
-        var body = call.ResponseBody(plain, out var note);
-        Log.Information("[ros] {Call} <- {Source} ({Len} bytes, {Note})", call.ToString(), source, plain.Length, note);
-        call.CaptureResponse(200, contentType, source, plain, body);
-        s.Response.Clear()
-            .SetBegin(200)
-            .SetHeader("Content-Type", contentType)
-            .SetBody(body);
-        s.SendResponse();
     }
 
     private static readonly LogOnce MissingResponses = new(512);
